@@ -3,14 +3,22 @@
   import { api, type CompraAcumulada, type Producto } from '$lib/api';
   import { toasts } from '$lib/stores/toasts.svelte';
   import { generateReportPDF } from '$lib/pdf';
+  import { printReportTicket } from '$lib/print';
   import SkeletonLoader from '$lib/components/SkeletonLoader.svelte';
 
-  // Get current date and first day of month as default strings
-  const today = new Date().toISOString().split('T')[0];
-  const firstDayOfMonth = today.substring(0, 8) + '01';
+  // Fecha local (YYYY-MM-DD). toISOString() daría la fecha UTC: después de las
+  // 7 p. m. en Colombia ya sería el día siguiente.
+  function fechaLocal(d = new Date()): string {
+    const mes = String(d.getMonth() + 1).padStart(2, '0');
+    const dia = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${mes}-${dia}`;
+  }
+
+  // Por defecto, el informe es del día de hoy.
+  const today = fechaLocal();
 
   // State (Svelte 5 Runes)
-  let fechaInicio = $state(firstDayOfMonth);
+  let fechaInicio = $state(today);
   let fechaFin = $state(today);
   let loading = $state(false);
   let reportGenerated = $state(false);
@@ -33,8 +41,8 @@
     }
   }
 
-  // Generate Report
-  async function generateReport() {
+  // Generate Report. Con imprimir=true abre la vista previa de impresión al terminar.
+  async function generateReport(imprimir = false) {
     if (!fechaInicio || !fechaFin) {
       toasts.error("Debe seleccionar ambas fechas.");
       return;
@@ -51,12 +59,31 @@
       const comprasData = await api.getComprasAcumuladas(fechaInicio, fechaFin);
       compras = comprasData;
       reportGenerated = true;
-      toasts.success("Informe generado con éxito.");
+      if (!imprimir) {
+        toasts.success("Informe generado con éxito.");
+      } else if (compras.length === 0) {
+        toasts.info("No se registraron compras en este rango de fechas; no hay nada que imprimir.");
+      }
     } catch (e: any) {
       console.error(e);
       toasts.error(`Error al generar informe: ${e}`);
     } finally {
       loading = false;
+    }
+
+    if (imprimir && reportGenerated && compras.length > 0) {
+      await printTicket();
+    }
+  }
+
+  // Imprimir ticket: abre el diálogo de impresión con vista previa
+  async function printTicket() {
+    if (!reportGenerated) return;
+    try {
+      await printReportTicket(fechaInicio, fechaFin, compras);
+    } catch (e: any) {
+      console.error("Print error:", e);
+      toasts.error(`Error al abrir la impresión: ${e?.message ?? e}`);
     }
   }
 
@@ -76,7 +103,7 @@
 
   onMount(() => {
     loadCatalog();
-    generateReport(); // Pre-load report for current month
+    generateReport(); // Precarga el informe del día (sin imprimir)
   });
 </script>
 
@@ -91,9 +118,14 @@
       <p class="page-subtitle">Visualiza la consolidación de compras y balances de caja</p>
     </div>
     {#if reportGenerated}
-      <button class="btn btn-secondary" onclick={exportPDF} title="Generar Ticket Impresora PDF">
-        Exportar Ticket PDF
-      </button>
+      <div class="header-actions">
+        <button class="btn btn-secondary" onclick={exportPDF} title="Guardar el ticket como archivo PDF">
+          Guardar PDF
+        </button>
+        <button class="btn btn-primary" onclick={printTicket} disabled={compras.length === 0} title="Abrir la vista previa de impresión del ticket">
+          Imprimir ticket
+        </button>
+      </div>
     {/if}
   </div>
 
@@ -109,8 +141,8 @@
         <input id="fechaFin" type="date" class="form-control" bind:value={fechaFin} />
       </div>
     </div>
-    <button class="btn btn-primary generate-btn shadow-glow" onclick={generateReport} disabled={loading}>
-      {loading ? 'Generando...' : 'Generar Informe'}
+    <button class="btn btn-primary generate-btn shadow-glow" onclick={() => generateReport(true)} disabled={loading} title="Consulta las compras del rango y abre la vista previa de impresión">
+      {loading ? 'Generando...' : 'Generar e imprimir'}
     </button>
   </div>
 
@@ -198,6 +230,11 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+  }
+
+  .header-actions {
+    display: flex;
+    gap: 10px;
   }
 
   .page-title {
