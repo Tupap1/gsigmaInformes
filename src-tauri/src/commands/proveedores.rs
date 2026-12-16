@@ -276,6 +276,28 @@ fn log_built(context: &str, q: &BuiltQuery) {
     }
 }
 
+pub(crate) const SOFT_DELETE_SIN_STATUS: &str =
+    "El proveedor tiene compras y esta base no tiene columna de estado para desactivarlo.";
+
+/// UPDATE del soft-delete (proveedor con compras): `status = 'I'` y, si la columna
+/// existe, `PROFECMOD = CURDATE()`. Sin columna `status` no hay forma de desactivar
+/// el proveedor, así que se devuelve error en lugar de reportar un éxito falso.
+pub(crate) fn build_soft_delete(prov: &TableSchema, id: &str) -> Result<BuiltQuery, String> {
+    if !prov.has("status") {
+        return Err(SOFT_DELETE_SIN_STATUS.to_string());
+    }
+    schema::build_update(
+        prov,
+        &[
+            Field::expr("status", "'I'").required(),
+            Field::expr("PROFECMOD", "CURDATE()"),
+        ],
+        "TRIM(`PROCOD`) = ?",
+        &[id],
+    )?
+    .ok_or_else(|| SOFT_DELETE_SIN_STATUS.to_string())
+}
+
 pub async fn perform_create_proveedor(
     db: &AppDb,
     input: CreateProveedorInput,
@@ -663,6 +685,22 @@ pub async fn perform_delete_proveedor(db: &AppDb, id: String) -> Result<DeleteRe
         has_purchases = !result_rows.is_empty();
     }
 
+    // Soft-delete: se arma con las columnas reales de pv.proveedo ANTES de abrir la
+    // transacción. Si la base no permite desactivar (sin `status`), no se escribe nada.
+    let soft_delete = if has_purchases {
+        let schemas = load_proveedor_schemas(&db.write_pool).await?;
+        let q = build_soft_delete(&schemas.prov, trimmed_id)?;
+        let status_col = schemas.prov.quoted("status").unwrap_or_else(|| "`status`".to_string());
+        let procod_col = schemas.prov.quoted("PROCOD").unwrap_or_else(|| "`PROCOD`".to_string());
+        let verify_sql = format!(
+            "SELECT TRIM(CAST({} AS CHAR)) FROM pv.proveedo WHERE TRIM({}) = ? LIMIT 1",
+            status_col, procod_col
+        );
+        Some((q, verify_sql))
+    } else {
+        None
+    };
+
     let mut tx = db.write_pool.begin().await.map_err(|e| {
         log::error!("Failed to begin transaction for delete: {:?}", e);
         "Ocurrió un error interno en el servidor.".to_string()
@@ -672,31 +710,36 @@ pub async fn perform_delete_proveedor(db: &AppDb, id: String) -> Result<DeleteRe
     let reason: String;
     let message: String;
 
-    if has_purchases {
-        let soft_del_res = sqlx::query(
-            "UPDATE pv.proveedo SET status = 'I', PROFECMOD = CURDATE() WHERE TRIM(PROCOD) = ?",
-        )
-        .bind(trimmed_id)
-        .execute(&mut *tx)
-        .await;
+    if let Some((q, verify_sql)) = soft_delete {
+        log_built("pv.proveedo (soft-delete)", &q);
+        q.to_query().execute(&mut *tx).await.map_err(|e| {
+            log::error!("Failed to deactivate supplier {}: {:?}\nSQL: {}", trimmed_id, e, q.sql);
+            "Ocurrió un error interno en el servidor.".to_string()
+        })?;
 
-        if let Err(e) = soft_del_res {
-            let err_str = e.to_string();
-            if err_str.contains("Unknown column") || err_str.contains("1054") {
-                sqlx::query(
-                    "UPDATE adm.trc SET TRCULTMOD = CURDATE() WHERE TRIM(TRCID) = ?",
-                )
-                .bind(trimmed_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e2| {
-                    log::error!("Failed to deactivate supplier {}: {:?}", trimmed_id, e2);
-                    "Ocurrió un error interno en el servidor.".to_string()
-                })?;
-            } else {
-                return Err("Ocurrió un error interno en el servidor.".to_string());
-            }
+        // Solo se reporta "desactivado" si la fila quedó de verdad con status = 'I'.
+        let status_after: Option<Option<String>> = sqlx::query_scalar(&verify_sql)
+            .bind(trimmed_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                log::error!("Failed to verify deactivation of supplier {}: {:?}", trimmed_id, e);
+                "Ocurrió un error interno en el servidor.".to_string()
+            })?;
+        let status_after = status_after.flatten();
+        if status_after.as_deref() != Some("I") {
+            log::error!(
+                "Soft-delete of supplier {} did not leave status = 'I' (read back: {:?}). Rolling back.",
+                trimmed_id,
+                status_after
+            );
+            let _ = tx.rollback().await;
+            return Err(
+                "No se pudo desactivar el proveedor: la columna de estado no quedó en 'I'. No se hizo ningún cambio."
+                    .to_string(),
+            );
         }
+
         action = "deactivated".to_string();
         reason = "El proveedor tiene transacciones históricas de compras. Se desactivó el registro para conservar integridad.".to_string();
         message = "Proveedor desactivado (soft-delete) por historial de transacciones.".to_string();
@@ -847,6 +890,46 @@ mod tests {
         ), "{}", sql);
         assert!(sql.contains("WHERE IFNULL(NULLIF(TRIM(CAST(p.`status` AS CHAR)), ''), 'A') = 'A'"), "{}", sql);
         assert!(!s.list_sql(true).contains("WHERE"));
+    }
+
+    #[test]
+    fn test_soft_delete_sin_status_no_reporta_exito() {
+        // Base sin columna `status` (como schemas_sin_proema): no se puede desactivar.
+        let s = schemas_sin_proema();
+        let err = build_soft_delete(&s.prov, "900120000000001").unwrap_err();
+        assert_eq!(err, SOFT_DELETE_SIN_STATUS);
+
+        // Aunque exista PROFECMOD, sin `status` sigue siendo error (antes se "desactivaba" igual).
+        let mut s2 = schemas_sin_proema();
+        s2.prov.columns.push(col("PROFECMOD", "date", true, false, None));
+        assert_eq!(
+            build_soft_delete(&s2.prov, "900120000000001").unwrap_err(),
+            SOFT_DELETE_SIN_STATUS
+        );
+    }
+
+    #[test]
+    fn test_soft_delete_sql_segun_columnas() {
+        // Con `status` y sin PROFECMOD: solo se cambia el estado.
+        let mut s = schemas_sin_proema();
+        s.prov.columns.push(col("status", "varchar", false, true, Some(1)));
+        let q = build_soft_delete(&s.prov, "900120000000001").unwrap();
+        assert_eq!(
+            q.sql,
+            "UPDATE pv.proveedo SET `status` = 'I' WHERE TRIM(`PROCOD`) = ?"
+        );
+        assert_eq!(q.binds, vec!["900120000000001"]);
+        assert_eq!(q.skipped, vec!["PROFECMOD".to_string()]);
+
+        // Esquema completo: estado y fecha de modificación.
+        s.prov.columns.push(col("PROFECMOD", "date", true, false, None));
+        let q = build_soft_delete(&s.prov, "900120000000001").unwrap();
+        assert_eq!(
+            q.sql,
+            "UPDATE pv.proveedo SET `status` = 'I', `PROFECMOD` = CURDATE() WHERE TRIM(`PROCOD`) = ?"
+        );
+        assert_eq!(q.binds, vec!["900120000000001"]);
+        assert!(q.skipped.is_empty());
     }
 
     #[test]
@@ -1055,6 +1138,23 @@ mod tests {
             .expect("Failed to initialize pools");
 
         let prov_id = "900120000000001".to_string();
+
+        // La prueba se adapta a la estructura real de la base conectada.
+        let schemas = load_proveedor_schemas(&db_state.write_pool).await.unwrap();
+        if !schemas.prov.has("status") {
+            // Sin columna de estado no hay forma de desactivar: debe devolver error,
+            // nunca un "deactivated" falso, y el proveedor debe seguir existiendo.
+            let err = perform_delete_proveedor(&db_state, prov_id.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err, SOFT_DELETE_SIN_STATUS);
+
+            let still = perform_get_proveedor(&db_state, prov_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(still.nombre, "PROVEEDOR CON COMPRAS S.A.S.");
+            return;
+        }
 
         sqlx::query("UPDATE pv.proveedo SET status = 'A' WHERE TRIM(PROCOD) = ?")
             .bind(&prov_id)
