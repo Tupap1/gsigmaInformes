@@ -2,6 +2,8 @@ use crate::db::{AppDb, AppState, get_db};
 use crate::models::proveedor::{
     CreateProveedorInput, DeleteResult, Proveedor, UpdateProveedorInput,
 };
+use crate::utils::schema::{self, coalesce, BuiltQuery, Field, TableSchema};
+use sqlx::MySqlPool;
 use tauri::State;
 
 fn map_upper_or_empty(val: &Option<String>) -> String {
@@ -88,170 +90,189 @@ fn pad_right(s: &str, len: usize) -> String {
 }
 
 
+// -------------------------------------------------------------------------
+// Estructura real de pv.proveedo y adm.trc
+// -------------------------------------------------------------------------
+// Las columnas de estas tablas cambian entre instalaciones del POS (p. ej. hay
+// bases sin `pv.proveedo.PROEMA`). Todas las consultas de este módulo se arman
+// con las columnas que `information_schema` reporta para la base conectada.
+
+pub(crate) struct ProveedorSchemas {
+    pub prov: TableSchema,
+    pub trc: TableSchema,
+}
+
+pub(crate) async fn load_proveedor_schemas(pool: &MySqlPool) -> Result<ProveedorSchemas, String> {
+    let prov = schema::load_table_schema(pool, "pv", "proveedo").await?;
+    let trc = schema::load_table_schema(pool, "adm", "trc").await?;
+    if !prov.has("PROCOD") {
+        return Err("La tabla pv.proveedo no tiene la columna PROCOD.".to_string());
+    }
+    if !trc.has("TRCID") {
+        return Err("La tabla adm.trc no tiene la columna TRCID.".to_string());
+    }
+    Ok(ProveedorSchemas { prov, trc })
+}
+
+impl ProveedorSchemas {
+    fn procod(&self) -> String {
+        self.prov.col_ref("p", "PROCOD").unwrap_or_else(|| "p.`PROCOD`".to_string())
+    }
+
+    fn trcid(&self) -> String {
+        self.trc.col_ref("t", "TRCID").unwrap_or_else(|| "t.`TRCID`".to_string())
+    }
+
+    fn from_join(&self) -> String {
+        format!(
+            "FROM pv.proveedo p INNER JOIN adm.trc t ON {} = {}",
+            self.procod(),
+            self.trcid()
+        )
+    }
+
+    /// `TRIM(x)` de una columna, o `NULL` si no existe en esta base.
+    fn trimmed(table: &TableSchema, alias: &str, column: &str) -> String {
+        table
+            .col_ref(alias, column)
+            .map(|r| format!("TRIM(CAST({} AS CHAR))", r))
+            .unwrap_or_else(|| "NULL".to_string())
+    }
+
+    fn num_doc_expr(&self) -> String {
+        coalesce(
+            vec![
+                self.prov.text_or_null("p", "PRONUMDOC"),
+                self.trc.text_or_null("t", "TRCNUMDOC"),
+            ],
+            "''",
+        )
+    }
+
+    fn tipo_doc_expr(&self) -> String {
+        coalesce(
+            vec![
+                self.prov.text_or_null("p", "PROTIPDOC"),
+                self.trc.text_or_null("t", "TRCTIPDOC"),
+            ],
+            "''",
+        )
+    }
+
+    /// Estado del proveedor. Si la base no tiene la columna `status`, todos se tratan como activos.
+    fn status_expr(&self) -> String {
+        match self.prov.text_or_null("p", "status") {
+            Some(s) => format!("IFNULL({}, 'A')", s),
+            None => "'A'".to_string(),
+        }
+    }
+
+    pub(crate) fn select_sql(&self) -> String {
+        let p = |c: &str| Self::trimmed(&self.prov, "p", c);
+        let t = |c: &str| Self::trimmed(&self.trc, "t", c);
+        let fields = [
+            format!("TRIM(CAST({} AS CHAR)) AS id", self.procod()),
+            format!("{} AS num_doc", self.num_doc_expr()),
+            format!("{} AS tipo_doc", self.tipo_doc_expr()),
+            format!(
+                "{} AS email",
+                coalesce(
+                    vec![
+                        self.prov.text_or_null("p", "PROEMA"),
+                        self.trc.text_or_null("t", "trcema1"),
+                    ],
+                    "NULL",
+                )
+            ),
+            format!("{} AS contacto", p("PROCON")),
+            format!("{} AS status", self.status_expr()),
+            format!(
+                "{} AS pais",
+                coalesce(
+                    vec![
+                        self.trc.text_or_null("t", "TRCPAI"),
+                        self.prov.text_or_null("p", "pais"),
+                    ],
+                    "NULL",
+                )
+            ),
+            format!(
+                "{} AS nombre",
+                coalesce(vec![self.trc.text_or_null("t", "TRCNOM")], "''")
+            ),
+            format!("{} AS apellido", t("TRCAPE")),
+            format!("{} AS telefono1", t("TRCTEL1")),
+            format!("{} AS telefono2", t("TRCTEL2")),
+            format!("{} AS direccion1", t("TRCDIR1")),
+            format!("{} AS ciudad", t("TRCCIU")),
+            format!("{} AS departamento", t("TRCDEPA")),
+            format!("{} AS resp_fisc", p("respfisc")),
+            format!("{} AS tax_scheme", p("taxscheme")),
+        ];
+        format!("SELECT\n  {}\n{}", fields.join(",\n  "), self.from_join())
+    }
+
+    pub(crate) fn list_sql(&self, include_inactive: bool) -> String {
+        let mut sql = self.select_sql();
+        if !include_inactive && self.prov.has("status") {
+            sql.push_str(&format!("\nWHERE {} = 'A'", self.status_expr()));
+        }
+        sql.push_str("\nORDER BY nombre ASC");
+        sql
+    }
+
+    pub(crate) fn get_sql(&self) -> String {
+        format!(
+            "{}\nWHERE TRIM({}) = ?",
+            self.select_sql(),
+            self.procod()
+        )
+    }
+}
+
 // core implementation functions to facilitate testing
 pub async fn perform_list_proveedores(
     db: &AppDb,
     include_inactive: Option<bool>,
 ) -> Result<Vec<Proveedor>, String> {
-    let include_inactive = include_inactive.unwrap_or(false);
-    let where_clause = if include_inactive {
-        ""
-    } else {
-        "WHERE p.status = 'A'"
-    };
+    let schemas = load_proveedor_schemas(&db.read_pool).await?;
+    let sql = schemas.list_sql(include_inactive.unwrap_or(false));
 
-    let query_primary = format!(
-        r#"
-      SELECT 
-        TRIM(p.PROCOD) AS id,
-        IFNULL(NULLIF(TRIM(p.PRONUMDOC), ''), TRIM(t.TRCNUMDOC)) AS num_doc,
-        IFNULL(NULLIF(TRIM(p.PROTIPDOC), ''), TRIM(t.TRCTIPDOC)) AS tipo_doc,
-        IFNULL(NULLIF(TRIM(p.PROEMA), ''), NULLIF(TRIM(t.trcema1), '')) AS email,
-        TRIM(p.PROCON) AS contacto,
-        p.status AS status,
-        TRIM(t.TRCPAI) AS pais,
-        TRIM(t.TRCNOM) AS nombre,
-        TRIM(t.TRCAPE) AS apellido,
-        TRIM(t.TRCTEL1) AS telefono1,
-        TRIM(t.TRCTEL2) AS telefono2,
-        TRIM(t.TRCDIR1) AS direccion1,
-        TRIM(t.TRCCIU) AS ciudad,
-        TRIM(t.TRCDEPA) AS departamento,
-        p.respfisc AS resp_fisc,
-        p.taxscheme AS tax_scheme
-      FROM pv.proveedo p
-      INNER JOIN adm.trc t ON p.PROCOD = t.TRCID
-      {}
-      ORDER BY t.TRCNOM ASC
-    "#,
-        where_clause
-    );
-
-    let res = sqlx::query_as::<_, Proveedor>(&query_primary)
+    sqlx::query_as::<_, Proveedor>(&sql)
         .fetch_all(&db.read_pool)
-        .await;
-
-    match res {
-        Ok(list) => Ok(list),
-        Err(e) => {
-            let err_str = e.to_string();
-            if err_str.contains("Unknown column") || err_str.contains("1054") {
-                let query_fallback = format!(
-                    r#"
-                  SELECT 
-                    TRIM(p.PROCOD) AS id,
-                    IFNULL(NULLIF(TRIM(p.PRONUMDOC), ''), TRIM(t.TRCNUMDOC)) AS num_doc,
-                    IFNULL(NULLIF(TRIM(p.PROTIPDOC), ''), TRIM(t.TRCTIPDOC)) AS tipo_doc,
-                    IFNULL(NULLIF(TRIM(p.PROEMA), ''), NULLIF(TRIM(t.trcema1), '')) AS email,
-                    TRIM(p.PROCON) AS contacto,
-                    'A' AS status,
-                    TRIM(t.TRCPAI) AS pais,
-                    TRIM(t.TRCNOM) AS nombre,
-                    TRIM(t.TRCAPE) AS apellido,
-                    TRIM(t.TRCTEL1) AS telefono1,
-                    TRIM(t.TRCTEL2) AS telefono2,
-                    TRIM(t.TRCDIR1) AS direccion1,
-                    TRIM(t.TRCCIU) AS ciudad,
-                    TRIM(t.TRCDEPA) AS departamento,
-                    NULL AS resp_fisc,
-                    NULL AS tax_scheme
-                  FROM pv.proveedo p
-                  INNER JOIN adm.trc t ON p.PROCOD = t.TRCID
-                  {}
-                  ORDER BY t.TRCNOM ASC
-                "#,
-                    where_clause
-                );
-                sqlx::query_as::<_, Proveedor>(&query_fallback)
-                    .fetch_all(&db.read_pool)
-                    .await
-                    .map_err(|e2| {
-                        log::error!("Error listing suppliers: {:?}", e2);
-                        "Ocurrió un error interno en el servidor.".to_string()
-                    })
-            } else {
-                log::error!("Error listing suppliers: {:?}", e);
-                Err("Ocurrió un error interno en el servidor.".to_string())
-            }
-        }
-    }
+        .await
+        .map_err(|e| {
+            log::error!("Error listing suppliers: {:?}\nSQL: {}", e, sql);
+            format!("Error al consultar proveedores (pv.proveedo / adm.trc): {}", e)
+        })
 }
 
 pub async fn perform_get_proveedor(db: &AppDb, id: String) -> Result<Proveedor, String> {
     let trimmed_id = id.trim();
-    let query_primary = r#"
-      SELECT 
-        TRIM(p.PROCOD) AS id,
-        IFNULL(NULLIF(TRIM(p.PRONUMDOC), ''), TRIM(t.TRCNUMDOC)) AS num_doc,
-        IFNULL(NULLIF(TRIM(p.PROTIPDOC), ''), TRIM(t.TRCTIPDOC)) AS tipo_doc,
-        IFNULL(NULLIF(TRIM(p.PROEMA), ''), NULLIF(TRIM(t.trcema1), '')) AS email,
-        TRIM(p.PROCON) AS contacto,
-        p.status AS status,
-        TRIM(t.TRCPAI) AS pais,
-        TRIM(t.TRCNOM) AS nombre,
-        TRIM(t.TRCAPE) AS apellido,
-        TRIM(t.TRCTEL1) AS telefono1,
-        TRIM(t.TRCTEL2) AS telefono2,
-        TRIM(t.TRCDIR1) AS direccion1,
-        TRIM(t.TRCCIU) AS ciudad,
-        TRIM(t.TRCDEPA) AS departamento,
-        p.respfisc AS resp_fisc,
-        p.taxscheme AS tax_scheme
-      FROM pv.proveedo p
-      INNER JOIN adm.trc t ON p.PROCOD = t.TRCID
-      WHERE TRIM(p.PROCOD) = ?
-    "#;
+    let schemas = load_proveedor_schemas(&db.read_pool).await?;
+    let sql = schemas.get_sql();
 
-    let res = sqlx::query_as::<_, Proveedor>(query_primary)
+    let result = sqlx::query_as::<_, Proveedor>(&sql)
         .bind(trimmed_id)
         .fetch_optional(&db.read_pool)
-        .await;
-
-    let result = match res {
-        Ok(prov_opt) => prov_opt,
-        Err(e) => {
-            let err_str = e.to_string();
-            if err_str.contains("Unknown column") || err_str.contains("1054") {
-                let query_fallback = r#"
-                  SELECT 
-                    TRIM(p.PROCOD) AS id,
-                    IFNULL(NULLIF(TRIM(p.PRONUMDOC), ''), TRIM(t.TRCNUMDOC)) AS num_doc,
-                    IFNULL(NULLIF(TRIM(p.PROTIPDOC), ''), TRIM(t.TRCTIPDOC)) AS tipo_doc,
-                    IFNULL(NULLIF(TRIM(p.PROEMA), ''), NULLIF(TRIM(t.trcema1), '')) AS email,
-                    TRIM(p.PROCON) AS contacto,
-                    'A' AS status,
-                    TRIM(t.TRCPAI) AS pais,
-                    TRIM(t.TRCNOM) AS nombre,
-                    TRIM(t.TRCAPE) AS apellido,
-                    TRIM(t.TRCTEL1) AS telefono1,
-                    TRIM(t.TRCTEL2) AS telefono2,
-                    TRIM(t.TRCDIR1) AS direccion1,
-                    TRIM(t.TRCCIU) AS ciudad,
-                    TRIM(t.TRCDEPA) AS departamento,
-                    NULL AS resp_fisc,
-                    NULL AS tax_scheme
-                  FROM pv.proveedo p
-                  INNER JOIN adm.trc t ON p.PROCOD = t.TRCID
-                  WHERE TRIM(p.PROCOD) = ?
-                "#;
-                sqlx::query_as::<_, Proveedor>(query_fallback)
-                    .bind(trimmed_id)
-                    .fetch_optional(&db.read_pool)
-                    .await
-                    .map_err(|e2| {
-                        log::error!("Error getting supplier {}: {:?}", trimmed_id, e2);
-                        "Ocurrió un error interno en el servidor.".to_string()
-                    })?
-            } else {
-                log::error!("Error getting supplier {}: {:?}", trimmed_id, e);
-                return Err("Ocurrió un error interno en el servidor.".to_string());
-            }
-        }
-    };
+        .await
+        .map_err(|e| {
+            log::error!("Error getting supplier {}: {:?}\nSQL: {}", trimmed_id, e, sql);
+            format!("Error al consultar el proveedor {}: {}", trimmed_id, e)
+        })?;
 
     match result {
         Some(prov) => Ok(prov),
         None => Err("Proveedor no encontrado".to_string()),
+    }
+}
+
+fn log_built(context: &str, q: &BuiltQuery) {
+    if !q.skipped.is_empty() {
+        log::info!("{}: columnas que no existen en esta base y se omiten: {:?}", context, q.skipped);
+    }
+    if !q.filled.is_empty() {
+        log::info!("{}: columnas obligatorias completadas con valor neutro: {:?}", context, q.filled);
     }
 }
 
@@ -276,6 +297,9 @@ pub async fn perform_create_proveedor(
 
     let empid = std::env::var("DB_EMPID").unwrap_or_else(|_| "000000000000001".to_string());
 
+    let schemas = load_proveedor_schemas(&db.write_pool).await?;
+    let (prov, trc) = (&schemas.prov, &schemas.trc);
+
     let mut tx = db.write_pool.begin().await.map_err(|e| {
         log::error!("Failed to begin transaction: {:?}", e);
         format!("Error al iniciar transacción en BD: {}", e)
@@ -285,29 +309,38 @@ pub async fn perform_create_proveedor(
         .execute(&mut *tx)
         .await;
 
-    let existing_prov: Option<String> =
-        sqlx::query_scalar("SELECT PROCOD FROM pv.proveedo WHERE TRIM(PRONUMDOC) = ?")
-            .bind(trimmed_doc)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| {
-                log::error!("Error checking duplicate supplier: {:?}", e);
-                format!("Error al consultar proveedor duplicado: {}", e)
-            })?;
+    if let Some(numdoc_col) = prov.quoted("PRONUMDOC") {
+        let existing_prov: Option<String> = sqlx::query_scalar(&format!(
+            "SELECT CAST(PROCOD AS CHAR) FROM pv.proveedo WHERE TRIM({}) = ? LIMIT 1",
+            numdoc_col
+        ))
+        .bind(trimmed_doc)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            log::error!("Error checking duplicate supplier: {:?}", e);
+            format!("Error al consultar proveedor duplicado: {}", e)
+        })?;
 
-    if existing_prov.is_some() {
-        return Err("Ya existe un proveedor con este número de documento.".to_string());
+        if existing_prov.is_some() {
+            return Err("Ya existe un proveedor con este número de documento.".to_string());
+        }
     }
 
-    let existing_trc: Option<String> =
-        sqlx::query_scalar("SELECT TRCID FROM adm.trc WHERE TRIM(TRCNUMDOC) = ?")
-            .bind(trimmed_doc)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| {
-                log::error!("Error checking duplicate third party: {:?}", e);
-                format!("Error al consultar tercero duplicado: {}", e)
-            })?;
+    let existing_trc: Option<String> = match trc.quoted("TRCNUMDOC") {
+        Some(numdoc_col) => sqlx::query_scalar(&format!(
+            "SELECT CAST(TRCID AS CHAR) FROM adm.trc WHERE TRIM({}) = ? LIMIT 1",
+            numdoc_col
+        ))
+        .bind(trimmed_doc)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            log::error!("Error checking duplicate third party: {:?}", e);
+            format!("Error al consultar tercero duplicado: {}", e)
+        })?,
+        None => None,
+    };
 
     let trcid: String;
 
@@ -326,29 +359,30 @@ pub async fn perform_create_proveedor(
     if let Some(trc_id) = existing_trc {
         trcid = trc_id.trim().to_string();
 
-        sqlx::query(
-            r#"
-            UPDATE adm.trc SET 
-              TRCNOM = ?, TRCAPE = ?, TRCTEL1 = ?, TRCTEL2 = ?, trcema1 = ?, 
-              TRCDIR1 = ?, TRCCIU = ?, TRCDEPA = ?, TRCULTMOD = CURDATE()
-            WHERE TRCID = ?
-            "#,
-        )
-        .bind(&nombre_upper)
-        .bind(&apellido_upper)
-        .bind(&tel1)
-        .bind(&tel2)
-        .bind(&email_val)
-        .bind(&dir1_upper)
-        .bind(&ciu_upper)
-        .bind(&dep_upper)
-        .bind(&trcid)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            log::error!("Failed to update existing trc {}: {:?}", trcid, e);
-            format!("Error al actualizar tercero (adm.trc): {}", e)
-        })?;
+        let update_trc = schema::build_update(
+            trc,
+            &[
+                Field::text("TRCNOM", nombre_upper.as_str()),
+                Field::text("TRCAPE", apellido_upper.as_str()),
+                Field::text("TRCTEL1", tel1.as_str()),
+                Field::text("TRCTEL2", tel2.as_str()),
+                Field::text("trcema1", email_val.as_str()),
+                Field::text("TRCDIR1", dir1_upper.as_str()),
+                Field::text("TRCCIU", ciu_upper.as_str()),
+                Field::text("TRCDEPA", dep_upper.as_str()),
+                Field::expr("TRCULTMOD", "CURDATE()"),
+            ],
+            "TRIM(`TRCID`) = ?",
+            &[trcid.as_str()],
+        )?;
+
+        if let Some(q) = update_trc {
+            log_built("adm.trc (UPDATE)", &q);
+            q.to_query().execute(&mut *tx).await.map_err(|e| {
+                log::error!("Failed to update existing trc {}: {:?}\nSQL: {}", trcid, e, q.sql);
+                format!("Error al actualizar tercero (adm.trc): {}", e)
+            })?;
+        }
     } else {
         let prefix = if trimmed_doc.len() >= 5 {
             &trimmed_doc[0..5]
@@ -357,7 +391,7 @@ pub async fn perform_create_proveedor(
         };
 
         let rows: Vec<String> =
-            sqlx::query_scalar("SELECT PROCOD FROM pv.proveedo WHERE PROCOD LIKE ?")
+            sqlx::query_scalar("SELECT CAST(PROCOD AS CHAR) FROM pv.proveedo WHERE PROCOD LIKE ?")
                 .bind(format!("{}%", prefix))
                 .fetch_all(&mut *tx)
                 .await
@@ -385,101 +419,60 @@ pub async fn perform_create_proveedor(
         let trc_tip = "P";
         let trc_nat = "J"; // Forzar siempre naturaleza jurídica para NIT en mayúscula
 
-        sqlx::query(
-            r#"
-            INSERT INTO adm.trc (
-              EMPID, TRCID, TRCNOM, TRCAPE, TRCTEL1, TRCTEL2, trcema1, 
-              TRCTIPDOC, TRCNUMDOC, TRCDIR1, TRCCIU, TRCPAI, TRCNAT, 
-              TRCDEPA, TRCTIP, TRCULTMOD
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CO', ?, ?, ?, CURDATE())
-            "#,
-        )
-        .bind(&empid)
-        .bind(&trcid)
-        .bind(&nombre_upper)
-        .bind(&apellido_upper)
-        .bind(&tel1)
-        .bind(&tel2)
-        .bind(&email_val)
-        .bind(tipo_doc)
-        .bind(trimmed_doc) // TRCNUMDOC sin espacios adicionales
-        .bind(&dir1_upper)
-        .bind(&ciu_upper)
-        .bind(trc_nat)
-        .bind(&dep_upper)
-        .bind(trc_tip)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            log::error!("Failed to insert new trc {}: {:?}", trcid, e);
+        let insert_trc = schema::build_insert(
+            trc,
+            &[
+                Field::text("EMPID", empid.as_str()),
+                Field::text("TRCID", trcid.as_str()).required(),
+                Field::text("TRCNOM", nombre_upper.as_str()),
+                Field::text("TRCAPE", apellido_upper.as_str()),
+                Field::text("TRCTEL1", tel1.as_str()),
+                Field::text("TRCTEL2", tel2.as_str()),
+                Field::text("trcema1", email_val.as_str()),
+                Field::text("TRCTIPDOC", tipo_doc),
+                Field::text("TRCNUMDOC", trimmed_doc), // TRCNUMDOC sin espacios adicionales
+                Field::text("TRCDIR1", dir1_upper.as_str()),
+                Field::text("TRCCIU", ciu_upper.as_str()),
+                Field::expr("TRCPAI", "'CO'"),
+                Field::text("TRCNAT", trc_nat),
+                Field::text("TRCDEPA", dep_upper.as_str()),
+                Field::text("TRCTIP", trc_tip),
+                Field::expr("TRCULTMOD", "CURDATE()"),
+            ],
+        )?;
+        log_built("adm.trc (INSERT)", &insert_trc);
+
+        insert_trc.to_query().execute(&mut *tx).await.map_err(|e| {
+            log::error!("Failed to insert new trc {}: {:?}\nSQL: {}", trcid, e, insert_trc.sql);
             format!("Error al insertar tercero (adm.trc): {}", e)
         })?;
     }
 
-    let insert_result = sqlx::query(
-        r#"
-        INSERT INTO pv.proveedo (
-          PROCOD, PROCON, PRONUMDOC, PROTIPDOC, PROEMA, EMPID, status, pais, PROPAGCOM, PROFECMOD, PROPLAENT, PROIMPNO, respfisc, taxscheme
-        ) VALUES (?, ?, ?, ?, ?, ?, 'A', 'CO', 'N', CURDATE(), 1, 1, ?, ?)
-        "#,
-    )
-    .bind(&trcid)
-    .bind(&contacto_upper)
-    .bind(trimmed_doc)
-    .bind(tipo_doc)
-    .bind(&email_val)
-    .bind(&empid)
-    .bind(&resp_fisc_val)
-    .bind(&tax_scheme_val)
-    .execute(&mut *tx)
-    .await;
+    let insert_prov = schema::build_insert(
+        prov,
+        &[
+            Field::text("PROCOD", trcid.as_str()).required(),
+            Field::text("PROCON", contacto_upper.as_str()),
+            Field::text("PRONUMDOC", trimmed_doc),
+            Field::text("PROTIPDOC", tipo_doc),
+            Field::text("PROEMA", email_val.as_str()),
+            Field::text("EMPID", empid.as_str()),
+            Field::expr("status", "'A'"),
+            Field::expr("pais", "'CO'"),
+            Field::expr("PROPAGCOM", "'N'"),
+            Field::expr("PROFECMOD", "CURDATE()"),
+            Field::expr("PROPLAENT", "1"),
+            Field::expr("PROIMPNO", "1"),
+            Field::text("respfisc", resp_fisc_val.as_str()),
+            Field::text("taxscheme", tax_scheme_val.as_str()),
+        ],
+    )?;
+    log_built("pv.proveedo (INSERT)", &insert_prov);
 
-    if let Err(e) = insert_result {
-        let err_str = e.to_string();
-        if err_str.contains("Unknown column") || err_str.contains("1054") {
-            let res2 = sqlx::query(
-                r#"
-                INSERT INTO pv.proveedo (
-                  PROCOD, PROCON, PRONUMDOC, PROTIPDOC, PROEMA, EMPID, PROPAGCOM, PROFECMOD, PROPLAENT, PROIMPNO
-                ) VALUES (?, ?, ?, ?, ?, ?, 'N', CURDATE(), 1, 1)
-                "#,
-            )
-            .bind(&trcid)
-            .bind(&contacto_upper)
-            .bind(trimmed_doc)
-            .bind(tipo_doc)
-            .bind(&email_val)
-            .bind(&empid)
-            .execute(&mut *tx)
-            .await;
-
-            if let Err(e2) = res2 {
-                let err_str2 = e2.to_string();
-                if err_str2.contains("Unknown column") || err_str2.contains("1054") {
-                    sqlx::query(
-                        r#"
-                        INSERT INTO pv.proveedo (
-                          PROCOD, PROCON, PRONUMDOC, PROTIPDOC, PROEMA, EMPID, PROPAGCOM, PROFECMOD, PROPLAENT, PROIMPNO
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'N', CURDATE(), 1, 1)
-                        "#,
-                    )
-                    .bind(&trcid)
-                    .bind(&contacto_upper)
-                    .bind(trimmed_doc)
-                    .bind(tipo_doc)
-                    .bind(&email_val)
-                    .bind(&empid)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e3| format!("Error al insertar proveedor (pv.proveedo): {}", e3))?;
-                } else {
-                    return Err(format!("Error al insertar proveedor (pv.proveedo): {}", e2));
-                }
-            }
-        } else {
-            return Err(format!("Error al insertar proveedor (pv.proveedo): {}", e));
-        }
-    }
+    insert_prov.to_query().execute(&mut *tx).await.map_err(|e| {
+        log::error!("Failed to insert proveedo {}: {:?}\nSQL: {}", trcid, e, insert_prov.sql);
+        format!("Error al insertar proveedor (pv.proveedo): {}", e)
+    })?;
 
     tx.commit().await.map_err(|e| {
         log::error!("Failed to commit transaction: {:?}", e);
@@ -504,6 +497,8 @@ pub async fn perform_update_proveedor(
         return Err("El correo electrónico (email) es requerido.".to_string());
     }
 
+    let schemas = load_proveedor_schemas(&db.write_pool).await?;
+
     let mut tx = db.write_pool.begin().await.map_err(|e| {
         log::error!("Failed to begin transaction: {:?}", e);
         format!("Error al iniciar transacción en BD: {}", e)
@@ -513,15 +508,22 @@ pub async fn perform_update_proveedor(
         .execute(&mut *tx)
         .await;
 
-    let existing: Option<(String, String)> =
-        sqlx::query_as("SELECT PROTIPDOC, PRONUMDOC FROM pv.proveedo WHERE TRIM(PROCOD) = ?")
-            .bind(trimmed_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| {
-                log::error!("Error checking supplier existence and document type: {:?}", e);
-                format!("Error al verificar existencia de proveedor: {}", e)
-            })?;
+    // Tipo y número de documento: de pv.proveedo, o de adm.trc si allí están vacíos o no existen.
+    let existing: Option<(String, String)> = sqlx::query_as(&format!(
+        "SELECT {} AS tipo_doc, {} AS num_doc FROM pv.proveedo p LEFT JOIN adm.trc t ON {} = {} WHERE TRIM({}) = ? LIMIT 1",
+        schemas.tipo_doc_expr(),
+        schemas.num_doc_expr(),
+        schemas.procod(),
+        schemas.trcid(),
+        schemas.procod()
+    ))
+    .bind(trimmed_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        log::error!("Error checking supplier existence and document type: {:?}", e);
+        format!("Error al verificar existencia de proveedor: {}", e)
+    })?;
 
     let (tipo_doc, num_doc) = match existing {
         Some((t, n)) => (t, n),
@@ -543,95 +545,53 @@ pub async fn perform_update_proveedor(
     let contacto_upper = map_upper_or_empty(&input.contacto);
     let resp_fisc_val = map_resp_fisc(&input.resp_fisc);
     let tax_scheme_val = map_tax_scheme(&input.tax_scheme);
+    let status_val = input.status.as_deref().unwrap_or("A").trim().to_uppercase();
 
-    sqlx::query(
-        r#"
-        UPDATE adm.trc SET 
-          TRCNOM = ?, TRCAPE = ?, TRCTEL1 = ?, TRCTEL2 = ?, trcema1 = ?, 
-          TRCDIR1 = ?, TRCCIU = ?, TRCDEPA = ?, TRCULTMOD = CURDATE()
-        WHERE TRIM(TRCID) = ?
-        "#,
-    )
-    .bind(&nombre_upper)
-    .bind(&apellido_upper)
-    .bind(&tel1)
-    .bind(&tel2)
-    .bind(&email_val)
-    .bind(&dir1_upper)
-    .bind(&ciu_upper)
-    .bind(&dep_upper)
-    .bind(trimmed_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        log::error!("Failed to update trc {}: {:?}", trimmed_id, e);
-        format!("Error al actualizar tercero (adm.trc): {}", e)
-    })?;
+    let update_trc = schema::build_update(
+        &schemas.trc,
+        &[
+            Field::text("TRCNOM", nombre_upper.as_str()),
+            Field::text("TRCAPE", apellido_upper.as_str()),
+            Field::text("TRCTEL1", tel1.as_str()),
+            Field::text("TRCTEL2", tel2.as_str()),
+            Field::text("trcema1", email_val.as_str()),
+            Field::text("TRCDIR1", dir1_upper.as_str()),
+            Field::text("TRCCIU", ciu_upper.as_str()),
+            Field::text("TRCDEPA", dep_upper.as_str()),
+            Field::expr("TRCULTMOD", "CURDATE()"),
+        ],
+        "TRIM(`TRCID`) = ?",
+        &[trimmed_id],
+    )?;
 
-    let status_val = input.status.as_deref().unwrap_or("A");
+    if let Some(q) = update_trc {
+        log_built("adm.trc (UPDATE)", &q);
+        q.to_query().execute(&mut *tx).await.map_err(|e| {
+            log::error!("Failed to update trc {}: {:?}\nSQL: {}", trimmed_id, e, q.sql);
+            format!("Error al actualizar tercero (adm.trc): {}", e)
+        })?;
+    }
 
-    let update_prov_res = sqlx::query(
-        r#"
-        UPDATE pv.proveedo SET 
-          PROCON = ?, PROEMA = ?, status = ?, PROFECMOD = CURDATE(), respfisc = ?, taxscheme = ?
-        WHERE TRIM(PROCOD) = ?
-        "#,
-    )
-    .bind(&contacto_upper)
-    .bind(&email_val)
-    .bind(status_val)
-    .bind(&resp_fisc_val)
-    .bind(&tax_scheme_val)
-    .bind(trimmed_id)
-    .execute(&mut *tx)
-    .await;
+    let update_prov = schema::build_update(
+        &schemas.prov,
+        &[
+            Field::text("PROCON", contacto_upper.as_str()),
+            Field::text("PROEMA", email_val.as_str()),
+            Field::text("status", status_val.as_str()),
+            Field::expr("PROFECMOD", "CURDATE()"),
+            Field::text("respfisc", resp_fisc_val.as_str()),
+            Field::text("taxscheme", tax_scheme_val.as_str()),
+        ],
+        "TRIM(`PROCOD`) = ?",
+        &[trimmed_id],
+    )?;
 
-    if let Err(e) = update_prov_res {
-        let err_str = e.to_string();
-        if err_str.contains("Unknown column") || err_str.contains("1054") {
-            let res2 = sqlx::query(
-                r#"
-                UPDATE pv.proveedo SET 
-                  PROCON = ?, PROEMA = ?, PROFECMOD = CURDATE(), respfisc = ?, taxscheme = ?
-                WHERE TRIM(PROCOD) = ?
-                "#,
-            )
-            .bind(&contacto_upper)
-            .bind(&email_val)
-            .bind(&resp_fisc_val)
-            .bind(&tax_scheme_val)
-            .bind(trimmed_id)
-            .execute(&mut *tx)
-            .await;
-
-            if let Err(e2) = res2 {
-                let err_str2 = e2.to_string();
-                if err_str2.contains("Unknown column") || err_str2.contains("1054") {
-                    sqlx::query(
-                        r#"
-                        UPDATE pv.proveedo SET 
-                          PROCON = ?, PROEMA = ?, PROFECMOD = CURDATE()
-                        WHERE TRIM(PROCOD) = ?
-                        "#,
-                    )
-                    .bind(&contacto_upper)
-                    .bind(&email_val)
-                    .bind(trimmed_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e3| {
-                        log::error!("Failed to update proveedo {}: {:?}", trimmed_id, e3);
-                        format!("Error al actualizar proveedor (pv.proveedo): {}", e3)
-                    })?;
-                } else {
-                    log::error!("Failed to update proveedo {}: {:?}", trimmed_id, e2);
-                    return Err(format!("Error al actualizar proveedor (pv.proveedo): {}", e2));
-                }
-            }
-        } else {
-            log::error!("Failed to update proveedo {}: {:?}", trimmed_id, e);
-            return Err(format!("Error al actualizar proveedor (pv.proveedo): {}", e));
-        }
+    if let Some(q) = update_prov {
+        log_built("pv.proveedo (UPDATE)", &q);
+        q.to_query().execute(&mut *tx).await.map_err(|e| {
+            log::error!("Failed to update proveedo {}: {:?}\nSQL: {}", trimmed_id, e, q.sql);
+            format!("Error al actualizar proveedor (pv.proveedo): {}", e)
+        })?;
     }
 
     tx.commit().await.map_err(|e| {
@@ -829,6 +789,65 @@ pub async fn delete_proveedor(app_state: State<'_, AppState>, id: String) -> Res
 mod tests {
     use super::*;
     use crate::db;
+    use crate::utils::schema::test_support::{col, table};
+
+    /// Base como la del POS que reportó el error: pv.proveedo sin PROEMA, status,
+    /// respfisc ni taxscheme; adm.trc con las columnas básicas.
+    fn schemas_sin_proema() -> ProveedorSchemas {
+        ProveedorSchemas {
+            prov: table(
+                "pv",
+                "proveedo",
+                vec![
+                    col("PROCOD", "varchar", false, false, Some(15)),
+                    col("PROCON", "varchar", true, true, Some(40)),
+                    col("PRONUMDOC", "varchar", false, false, Some(15)),
+                    col("PROTIPDOC", "varchar", false, false, Some(1)),
+                ],
+            ),
+            trc: table(
+                "adm",
+                "trc",
+                vec![
+                    col("TRCID", "varchar", false, false, Some(20)),
+                    col("TRCNOM", "varchar", false, false, Some(200)),
+                    col("trcema1", "varchar", true, true, Some(80)),
+                    col("TRCNUMDOC", "varchar", false, false, Some(20)),
+                ],
+            ),
+        }
+    }
+
+    #[test]
+    fn test_select_uses_only_existing_columns() {
+        let s = schemas_sin_proema();
+        let sql = s.list_sql(false);
+        assert!(!sql.contains("PROEMA"), "{}", sql);
+        assert!(!sql.contains("status`"), "{}", sql);
+        assert!(!sql.contains("respfisc"), "{}", sql);
+        assert!(!sql.contains("TRCTEL1"), "{}", sql);
+        assert!(!sql.contains("WHERE"), "sin columna status no se filtra: {}", sql);
+        assert!(sql.contains("COALESCE(NULLIF(TRIM(CAST(t.`trcema1` AS CHAR)), ''), NULL) AS email"), "{}", sql);
+        assert!(sql.contains("'A' AS status"), "{}", sql);
+        assert!(sql.contains("NULL AS resp_fisc"), "{}", sql);
+        assert!(sql.contains("FROM pv.proveedo p INNER JOIN adm.trc t ON p.`PROCOD` = t.`TRCID`"));
+
+        let get = s.get_sql();
+        assert!(get.ends_with("WHERE TRIM(p.`PROCOD`) = ?"), "{}", get);
+    }
+
+    #[test]
+    fn test_select_with_full_schema_filters_inactive() {
+        let mut s = schemas_sin_proema();
+        s.prov.columns.push(col("PROEMA", "varchar", true, true, Some(50)));
+        s.prov.columns.push(col("status", "varchar", false, true, Some(1)));
+        let sql = s.list_sql(false);
+        assert!(sql.contains(
+            "COALESCE(NULLIF(TRIM(CAST(p.`PROEMA` AS CHAR)), ''), NULLIF(TRIM(CAST(t.`trcema1` AS CHAR)), ''), NULL) AS email"
+        ), "{}", sql);
+        assert!(sql.contains("WHERE IFNULL(NULLIF(TRIM(CAST(p.`status` AS CHAR)), ''), 'A') = 'A'"), "{}", sql);
+        assert!(!s.list_sql(true).contains("WHERE"));
+    }
 
     #[test]
     fn test_map_resp_fisc_and_tax_scheme_formatting() {
