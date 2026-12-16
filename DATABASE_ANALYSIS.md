@@ -109,4 +109,4 @@ Toda creación de proveedor debe registrarse en transacción en ambas tablas:
 ### Borrado Seguro
 Para evitar inconsistencias en el POS histórico:
 - **Proveedores sin transacciones**: Si un proveedor fue creado por error y **no tiene compras asociadas** (`pv.compra`), se le puede aplicar un borrado seguro (eliminar de `pv.proveedo` y `adm.trc`).
-- **Proveedores con transacciones**: No se pueden borrar físicamente. Se desactivan mediante soft-delete cambiando el campo `status` a `'I'` (Inactivo).
+- **Proveedores con transacciones**: No se pueden borrar físicamente. Se desactivan mediante soft-delete cambiando el campo `status` a `'I'` (Inactivo). Si la base no tiene la columna `status`, la aplicación rechaza el borrado con un error en lugar de reportar una desactivación que no ocurrió.
